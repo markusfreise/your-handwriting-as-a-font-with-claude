@@ -4,3 +4,10 @@ test_scans/
 __pycache__/
 *.png
 !examples/*.png
+*.ttf
+*.otf
+*.woff
+*.woff2
+*.pdf
+!handwriting_template_flow.pdf
+!handwriting_template_cells.pdf
