@@ -11,9 +11,10 @@ Requires: numpy, opencv-python, scipy, scikit-image, fonttools, Pillow.
 import argparse, glob, json, os, sys
 import numpy as np, cv2
 from scipy import ndimage
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from skimage.morphology import skeletonize
 from fontTools.fontBuilder import FontBuilder
+from fontTools.ttLib import newTable
 from fontTools.pens.recordingPen import RecordingPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.pens.cu2quPen import Cu2QuPen
@@ -22,7 +23,7 @@ from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
 
 # ============================================================ config
 SCALE = 4.0            # registered px per PDF point (~288 dpi)
-THR = 100              # ink threshold on the registered greyscale
+THR = 112              # ink threshold on the registered greyscale
 UPM, CAP_UNITS = 1000, 700
 SB0 = 40
 UP, SMOOTH, RESAMPLE, CORNER = 4, 9, 7.0, 78
@@ -32,7 +33,7 @@ CAP_RATIO, DIG_RATIO = 1.45, 1.38          # vs x-height
 NORM_CLIP = (0.7, 1.4)
 
 DESCENDERS = set('gjpqyß,;()[]{}/\\@$§„‚çµ')
-NOSNAP = set('"\'“‘·-–=+*°^~¿¡')
+NOSNAP = set('"\'“‘·-–=+*°^~¿¡:')
 XSET = set('aceimnorsuvwxzæøœ')
 ASET = set('bdfhkltß')
 DSET = set('gjpqy')
@@ -114,24 +115,35 @@ def strip(page_img, ln, L):
 
 
 def ink_mask(sub, guides):
-    b = sub < THR
-    linemask = np.zeros_like(b)
+    """Strip only full-width printed template guide lines while preserving
+    thin horizontal pen strokes and small dots (i/j/umlauts)."""
+    b = (sub < THR)
+    row_dark = (sub < 185).mean(axis=1)
+    b_clean = b.copy()
     for y in guides:
-        y = int(round(y))
-        if not (10 < y < b.shape[0] - 10): continue
-        band = slice(max(0, y - 11), y + 12)
-        seg = b[band, :].astype(np.uint8)
-        thick = cv2.morphologyEx(seg, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 12)))
-        thin = seg & ~thick
-        line = cv2.morphologyEx(thin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 1)))
-        line = cv2.dilate(line, np.ones((3, 3), np.uint8)) & ~thick
-        linemask[band, :] |= line.astype(bool)
-    b &= ~linemask
-    m = cv2.morphologyEx(b.astype(np.uint8), cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 15)))
-    return (m & (sub < THR)).astype(bool)
+        yi = int(round(y))
+        lo = max(0, yi - 10)
+        hi = min(b.shape[0], yi + 11)
+        line_rows = [r for r in range(lo, hi) if row_dark[r] > 0.35]
+        if not line_rows:
+            continue
+        r0, r1 = max(0, min(line_rows) - 1), min(b.shape[0], max(line_rows) + 2)
+        above = b[max(0, r0 - 3):r0, :].any(axis=0) if r0 > 0 else np.zeros(b.shape[1], bool)
+        below = b[r1:min(b.shape[0], r1 + 3), :].any(axis=0) if r1 < b.shape[0] else np.zeros(b.shape[1], bool)
+        real_ink_on_line = (sub[r0:r1, :] < 96)
+        bridge_cols = above & below
+        b_clean[r0:r1, :] = real_ink_on_line | (b[r0:r1, :] & bridge_cols[None, :])
+        near_ink = ndimage.binary_dilation(above | below, iterations=1)
+        b_clean[r0:r1, ~near_ink] &= (sub[r0:r1, ~near_ink] < 85)
+    # Remove isolated grey caption specks in the top margin above cap height
+    if b_clean[:18, :].any():
+        conn = b_clean[18:24, :].any(axis=0)
+        keep_top = ndimage.binary_dilation(conn, iterations=4)
+        b_clean[:18, ~keep_top] = False
+    return b_clean.astype(bool)
 
 
-def components(mask, minarea=40):
+def components(mask, minarea=10):
     lab, n = ndimage.label(mask, structure=np.ones((3, 3)))
     out = []
     for i, sl in enumerate(ndimage.find_objects(lab)):
@@ -151,23 +163,86 @@ def is_scribble(k, lab):
     return int(cv2.erode(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (23, 23))).sum()) > 150
 
 
-def group_marks(comps, xh_px):
-    """attach dots, accents, cedillas to the base letter they sit over/under"""
+def group_marks(comps, xh_px, text=''):
+    """Attach dots, umlauts, accents, and cedillas to their base letter while
+    preserving the base letter's true body_y0 (base_y0) for height normalization."""
     comps = sorted(comps, key=lambda k: -k['area'])
+    is_punct_line = all(not c.isalpha() for c in text if not c.isspace())
     bases, marks = [], []
     for k in comps:
-        (marks if (k['area'] < 0.5 * xh_px * xh_px * 0.35 and k['h'] < 0.6 * xh_px) else bases).append(k)
-    groups = [dict(parts=[b], x0=b['x0'], x1=b['x1'], y0=b['y0'], y1=b['y1']) for b in bases]
+        is_small_mark = (
+            k['h'] < 0.48 * xh_px
+            and k['w'] < 1.60 * xh_px
+            and k['area'] < 0.35 * xh_px * xh_px
+        )
+        if is_punct_line:
+            bases.append(k)
+        elif is_small_mark:
+            marks.append(k)
+        else:
+            bases.append(k)
+
+    bases.sort(key=lambda b: b['x0'])
+    groups = [dict(parts=[b], x0=b['x0'], x1=b['x1'], y0=b['y0'], y1=b['y1'],
+                   base_x0=b['x0'], base_x1=b['x1'], base_y0=b['y0'], base_y1=b['y1']) for b in bases]
+
+    if is_punct_line:
+        merged, used = [], [False] * len(groups)
+        for i, g in enumerate(groups):
+            if used[i]: continue
+            used[i] = True
+            cur = dict(parts=list(g['parts']), x0=g['x0'], x1=g['x1'], y0=g['y0'], y1=g['y1'],
+                       base_x0=g['base_x0'], base_x1=g['base_x1'], base_y0=g['base_y0'], base_y1=g['base_y1'])
+            changed = True
+            while changed:
+                changed = False
+                cx = (cur['x0'] + cur['x1']) / 2
+                for j, o in enumerate(groups):
+                    if used[j]: continue
+                    ox = (o['x0'] + o['x1']) / 2
+                    x_overlap = min(cur['x1'], o['x1']) - max(cur['x0'], o['x0'])
+                    x_gap = max(cur['x0'] - o['x1'], o['x0'] - cur['x1'])
+                    y_gap = max(cur['y0'] - o['y1'], o['y0'] - cur['y1'])
+                    y_overlap = min(cur['y1'], o['y1']) - max(cur['y0'], o['y0'])
+                    both_small = (cur['x1'] - cur['x0'] < 0.7 * xh_px and o['x1'] - o['x0'] < 0.7 * xh_px
+                                  and cur['y1'] - cur['y0'] < 0.85 * xh_px and o['y1'] - o['y0'] < 0.85 * xh_px)
+                    is_vert_stack = (x_overlap >= -10 or abs(cx - ox) <= 14) and -4 < y_gap < 1.6 * xh_px
+                    is_twin_quote = both_small and 0 <= x_gap <= 14 and y_overlap > 2
+                    if is_vert_stack or is_twin_quote:
+                        used[j] = True
+                        cur['parts'].extend(o['parts'])
+                        cur['x0'] = min(cur['x0'], o['x0']); cur['x1'] = max(cur['x1'], o['x1'])
+                        cur['y0'] = min(cur['y0'], o['y0']); cur['y1'] = max(cur['y1'], o['y1'])
+                        cur['base_x0'] = cur['x0']; cur['base_x1'] = cur['x1']
+                        cur['base_y0'] = cur['y0']; cur['base_y1'] = cur['y1']
+                        changed = True
+            merged.append(cur)
+        merged.sort(key=lambda g: g['x0'])
+        return merged
+
+    xtol = max(16.0, 0.35 * xh_px)
     for m in marks:
         cx = (m['x0'] + m['x1']) / 2
-        cand = [g for g in groups if g['x0'] - 8 <= cx <= g['x1'] + 8]
+        cand = []
+        for g in groups:
+            if g['base_x0'] - xtol <= cx <= g['base_x1'] + xtol:
+                above = m['y1'] <= g['base_y0'] + 0.35 * xh_px and (g['base_y0'] - m['y1']) < 1.3 * xh_px
+                below = m['y0'] >= g['base_y1'] - 0.25 * xh_px and (m['y0'] - g['base_y1']) < 0.8 * xh_px
+                if above or below:
+                    dx = 0.0 if g['base_x0'] <= cx <= g['base_x1'] else min(abs(cx - g['base_x0']), abs(cx - g['base_x1']))
+                    dy = max(0.0, g['base_y0'] - m['y1']) if above else max(0.0, m['y0'] - g['base_y1'])
+                    g_cx = (g['base_x0'] + g['base_x1']) / 2
+                    score = dx * 2.5 + abs(cx - g_cx) * 0.4 + dy * 0.6
+                    cand.append((score, g))
         if not cand:
-            groups.append(dict(parts=[m], x0=m['x0'], x1=m['x1'], y0=m['y0'], y1=m['y1'])); continue
-        g = min(cand, key=lambda g: min(abs(m['y1'] - g['y0']), abs(m['y0'] - g['y1'])))
+            groups.append(dict(parts=[m], x0=m['x0'], x1=m['x1'], y0=m['y0'], y1=m['y1'],
+                               base_x0=m['x0'], base_x1=m['x1'], base_y0=m['y0'], base_y1=m['y1']))
+            continue
+        _, g = min(cand, key=lambda pair: pair[0])
         g['parts'].append(m)
         g['x0'] = min(g['x0'], m['x0']); g['x1'] = max(g['x1'], m['x1'])
         g['y0'] = min(g['y0'], m['y0']); g['y1'] = max(g['y1'], m['y1'])
-    groups.sort(key=lambda g: g['x0'])
+    groups.sort(key=lambda g: g['base_x0'])
     return groups
 
 
@@ -194,6 +269,7 @@ def split_group(g, lab, mask, n):
         ys = np.where(sub.any(1))[0]
         if len(ys) == 0: continue
         out.append(dict(parts=None, x0=x0 + a, x1=x0 + b, y0=g['y0'] + ys.min(), y1=g['y0'] + ys.max() + 1,
+                        base_x0=x0 + a, base_x1=x0 + b, base_y0=g['y0'] + ys.min(), base_y1=g['y0'] + ys.max() + 1,
                         cut=True))
     return out or [g]
 
@@ -232,7 +308,8 @@ def align_runs(cl, word, xh_px, ybase=None):
                 run = cl[k:i]
                 w = run[-1]['x1'] - run[0]['x0']
                 gaps = [run[t + 1]['x0'] - run[t]['x1'] for t in range(len(run) - 1)]
-                cost = abs(w - e) / e + ((max(gaps) / (0.5 * xh_px)) ** 2 if gaps else 0.0)
+                gap_pen = (max(gaps) / (0.45 * xh_px)) ** 2 if gaps and max(gaps) > 0 else 0.0
+                cost = abs(w - e) / e + gap_pen
                 if ybase is not None:
                     ch = word[j - 1]
                     top = ybase - min(r['y0'] for r in run); desc = max(r['y1'] for r in run) - ybase
@@ -248,7 +325,12 @@ def align_runs(cl, word, xh_px, ybase=None):
         parts = []
         for r in run: parts += (r.get('parts') or [])
         out.append(dict(parts=parts or None, x0=run[0]['x0'], x1=run[-1]['x1'],
-                        y0=min(r['y0'] for r in run), y1=max(r['y1'] for r in run), cut=any(r.get('cut') for r in run)))
+                        y0=min(r['y0'] for r in run), y1=max(r['y1'] for r in run),
+                        base_x0=min(r.get('base_x0', r['x0']) for r in run),
+                        base_x1=max(r.get('base_x1', r['x1']) for r in run),
+                        base_y0=min(r.get('base_y0', r['y0']) for r in run),
+                        base_y1=max(r.get('base_y1', r['y1']) for r in run),
+                        cut=any(r.get('cut') for r in run)))
         i = k
     return out[::-1]
 
@@ -260,9 +342,9 @@ def words_of(text):
 def segment_line(sub, ybase, guides, text, xh_px):
     """returns list of (char, glyphdict) for the expected text of this line"""
     mask = ink_mask(sub, guides)
-    lab, comps = components(mask)
+    lab, comps = components(mask, minarea=10)
     comps = [k for k in comps if not is_scribble(k, lab)]
-    groups = group_marks(comps, xh_px)
+    groups = group_marks(comps, xh_px, text=text)
     if not groups: return []
     # cluster groups into words by gap
     gaps = [groups[i + 1]['x0'] - groups[i]['x1'] for i in range(len(groups) - 1)]
@@ -302,8 +384,13 @@ def segment_line(sub, ybase, guides, text, xh_px):
                 gm = np.zeros_like(mask); gm[g['y0']:g['y1'], g['x0']:g['x1']] = mask[g['y0']:g['y1'], g['x0']:g['x1']]
             ys, xs = np.where(gm)
             if len(xs) == 0: continue
-            result.append((ch, dict(mask=gm, bbox=(xs.min(), ys.min(), xs.max() + 1, ys.max() + 1), ybase=ybase,
-                                    main_bbox=(g['x0'], g['y0'], g['x1'], g['y1']))))
+            result.append((ch, dict(
+                mask=gm,
+                bbox=(xs.min(), ys.min(), xs.max() + 1, ys.max() + 1),
+                ybase=ybase,
+                main_bbox=(g.get('base_x0', g['x0']), g.get('base_y0', g['y0']),
+                           g.get('base_x1', g['x1']), g.get('base_y1', g['y1']))
+            )))
     return result
 
 
@@ -356,18 +443,35 @@ def trace(g, pen, K, delta_pre=0.0):
     sub = g['mask'][max(0, y0 - pad):y1 + pad, max(0, x0 - pad):x1 + pad].astype(np.uint8) * 255
     oy, ox = max(0, y0 - pad), max(0, x0 - pad)
     big = cv2.resize(sub, None, fx=UP, fy=UP, interpolation=cv2.INTER_CUBIC)
-    big = cv2.GaussianBlur(big, (0, 0), UP * 0.6)
-    _, big = cv2.threshold(big, 127, 255, cv2.THRESH_BINARY)
-    r = int(round(abs(delta_pre) / 2 * UP))
+    big = cv2.GaussianBlur(big, (0, 0), UP * 0.5)
+    _, big = cv2.threshold(big, 120, 255, cv2.THRESH_BINARY)
+    delta_clamped = max(delta_pre, -1.6)
+    r = int(round(abs(delta_clamped) / 2 * UP))
     if r >= 1:
         ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
-        big = cv2.dilate(big, ker) if delta_pre > 0 else cv2.erode(big, ker)
+        if delta_clamped > 0:
+            big = cv2.dilate(big, ker)
+        else:
+            # Protect small dots (i, j, umlauts) and thin strokes from eroding away
+            lab_b, nb = ndimage.label(big > 0)
+            out_b = np.zeros_like(big)
+            for idx in range(1, nb + 1):
+                comp = (lab_b == idx).astype(np.uint8) * 255
+                area = comp.sum() // 255
+                if area > 120 * UP * UP:
+                    eroded = cv2.erode(comp, ker)
+                    _, n_after = ndimage.label(eroded > 0)
+                    if n_after <= 2 and (eroded.sum() // 255) > 0.35 * area:
+                        comp = eroded
+                out_b |= comp
+            big = out_b
     cnts, _ = cv2.findContours(big, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
     ybase = g['ybase']
     P = lambda px, py: (int(round((ox + px / UP - x0) * K + SB0)), int(round((ybase - (oy + py / UP)) * K)))
     for cnt in cnts:
-        if cv2.contourArea(cnt) < 30 * UP * UP / 16: continue
-        p = _resample(_smooth(cnt.reshape(-1, 2).astype(float), SMOOTH), RESAMPLE)
+        if cv2.contourArea(cnt) < 6 * UP * UP / 16: continue
+        is_dot = cv2.contourArea(cnt) < 90 * UP * UP
+        p = _resample(_smooth(cnt.reshape(-1, 2).astype(float), 5 if is_dot else SMOOTH), 3.5 if is_dot else RESAMPLE)
         if len(p) < 6: continue
         corner = _corners(p); pts = [P(*q) for q in p]; n = len(pts)
         pen.moveTo(pts[0])
@@ -416,6 +520,18 @@ def shift(rec, dx):
     return [(op, tuple((p[0] + dx, p[1]) for p in args)) if args else (op, args) for op, args in rec]
 
 
+PUNCT_LEFT_AIR = {'exclam', 'question', 'colon', 'semicolon', 'comma', 'period', 'parenright', 'guillemotright'}
+PUNCT_RIGHT_AIR = {'parenleft', 'guillemotleft', 'exclamdown', 'questiondown'}
+PUNCT_KERN_GUARD = PUNCT_LEFT_AIR | PUNCT_RIGHT_AIR | {
+    'quotedbl', 'quotedblbase', 'quotedblleft', 'quotesingle', 'quotesinglbase', 'quoteleft', 'slash',
+}
+OVERHANG_CAPS = {'F', 'P', 'T', 'V', 'W', 'Y'}
+
+
+def _base_gname(n):
+    return n.split('.', 1)[0]
+
+
 def space_all(shapes, metrics):
     new_s, new_m, prof = {}, {}, {}
     for n, rec in shapes.items():
@@ -431,8 +547,14 @@ def space_all(shapes, metrics):
         orr = adv - np.clip(r[band], rmax_b - DEPTH, rmax_b).mean()
         above = (ROWS >= -25) & ok
         lmin, rmax = (np.nanmin(l[above]), np.nanmax(r[above])) if above.sum() >= 2 else (np.nanmin(l), np.nanmax(r))
-        dl = max(round(TARGET_SB - ol), MIN_SB - lmin); dr = max(round(TARGET_SB - orr), MIN_SB - (adv - rmax))
-        new_s[n] = shift(rec, dl); new_m[n] = (int(round(max(120, adv + dl + dr))), 0)
+        bn = _base_gname(n)
+        min_l = 65 if bn in PUNCT_LEFT_AIR else MIN_SB
+        min_r = 65 if bn in PUNCT_RIGHT_AIR else MIN_SB
+        dl = max(round(TARGET_SB - ol), min_l - lmin); dr = max(round(TARGET_SB - orr), min_r - (adv - rmax))
+        shifted = shift(rec, dl)
+        xs_all = [p[0] for op, args in shifted if args for p in args]
+        lsb = int(round(min(xs_all))) if xs_all else 0
+        new_s[n] = shifted; new_m[n] = (int(round(max(120, adv + dl + dr))), lsb)
     for n, rec in new_s.items():
         prof[n] = profile(rec) if rec else (None, None)
     return new_s, new_m, prof
@@ -444,14 +566,20 @@ def pair_kern(prof, metrics, names):
         la, ra = prof[a]
         if ra is None: continue
         adva = metrics[a][0]; rmax = np.nanmax(ra); ra_c = np.clip(ra, rmax - DEPTH, rmax)
+        ba = _base_gname(a)
         for b in names:
             lb, rb = prof[b]
             if lb is None: continue
+            bb = _base_gname(b)
             lmin = np.nanmin(lb); lb_c = np.clip(lb, lmin, lmin + DEPTH)
             both = (~np.isnan(ra)) & (~np.isnan(lb))
             if both.sum() < 2: continue
             k = int(round(TARGET_GAP - ((adva - ra_c[both]) + lb_c[both]).min()))
-            k = max(MAX_KERN, min(MIN_KERN, k))
+            if ba in PUNCT_KERN_GUARD or bb in PUNCT_KERN_GUARD:
+                neg_cap = -45 if (ba in OVERHANG_CAPS and bb in ('period', 'comma')) else -20
+                k = max(neg_cap, min(MIN_KERN, k))
+            else:
+                k = max(MAX_KERN, min(MIN_KERN, k))
             if abs(k) >= 12: kern[(a, b)] = k
     return kern
 
@@ -501,18 +629,29 @@ def main():
     if not glyphs:
         sys.exit('no glyphs found')
 
-    # contact sheet so you can check every assignment by eye
-    keys = sorted(glyphs, key=lambda k: (k[0], k[1])); tw, th, cols = 110, 130, 20
-    sheet = np.full(((len(keys) + cols - 1) // cols * th, cols * tw), 255, np.uint8)
+    # contact sheet with full Unicode labels so accented/special chars are readable
+    label_font = None
+    for cand in ('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+                 '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf'):
+        if os.path.exists(cand):
+            label_font = ImageFont.truetype(cand, 14)
+            break
+    if label_font is None:
+        label_font = ImageFont.load_default()
+    keys = sorted(glyphs, key=lambda k: (k[0], k[1])); tw, th, cols = 115, 136, 20
+    sheet = Image.new('RGB', (cols * tw, (len(keys) + cols - 1) // cols * th), (255, 255, 255))
+    sd = ImageDraw.Draw(sheet)
     for i, k in enumerate(keys):
         g = glyphs[k]; x0, y0, x1, y1 = g['bbox']
         m = (~g['mask'][y0:y1, x0:x1]).astype(np.uint8) * 255
-        sc = min((tw - 10) / max(1, m.shape[1]), (th - 24) / max(1, m.shape[0]), 1.0)
-        m = cv2.resize(m, (max(1, int(m.shape[1] * sc)), max(1, int(m.shape[0] * sc))))
-        r, c = divmod(i, cols); tile = sheet[r * th:(r + 1) * th, c * tw:(c + 1) * tw]
-        tile[20:20 + m.shape[0], 5:5 + m.shape[1]] = m
-        cv2.putText(tile, f'{k[0]} v{k[1]}'.encode('ascii', 'replace').decode(), (3, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.45, 0, 1)
-    cv2.imwrite(os.path.join(args.out, 'glyphs-check.png'), sheet)
+        crop = Image.fromarray(m).convert('RGB')
+        sc = min((tw - 12) / max(1, crop.width), (th - 28) / max(1, crop.height), 1.0)
+        crop = crop.resize((max(1, int(crop.width * sc)), max(1, int(crop.height * sc))), Image.Resampling.NEAREST)
+        r, c = divmod(i, cols); xt, yt = c * tw, r * th
+        sd.rectangle([xt, yt, xt + tw - 1, yt + th - 1], outline=(235, 235, 235))
+        sd.text((xt + 5, yt + 3), f'{k[0]} v{k[1]}', font=label_font, fill=(25, 75, 165))
+        sheet.paste(crop, (xt + (tw - crop.width) // 2, yt + 24 + (th - 28 - crop.height) // 2))
+    sheet.save(os.path.join(args.out, 'glyphs-check.png'))
 
     glyphs = {k: prepared(k[0], g) for k, g in glyphs.items()}
     med = lambda S: float(np.median([body_top(c, g) for (c, v), g in glyphs.items() if c in S] or [XH_GUESS]))
@@ -563,13 +702,14 @@ def main():
         meas.setdefault((na, nb), []).append(gap_u - (rsb_a + lsb_b))
     for k, vals in meas.items():
         v = int(round(float(np.median(vals))))
-        v = max(MAX_KERN, min(MIN_KERN * 3, v))
+        neg_cap = -20 if (_base_gname(k[0]) in PUNCT_KERN_GUARD or _base_gname(k[1]) in PUNCT_KERN_GUARD) else MAX_KERN
+        v = max(neg_cap, min(MIN_KERN * 3, v))
         if abs(v) >= 12: KERN[k] = v
         else: KERN.pop(k, None)
     print(f'glyphs {len(shapes)}  kern pairs {len(KERN)} ({len(meas)} measured from your writing)')
 
     order = ['.notdef', 'space'] + sorted(n for n in shapes if n not in ('.notdef', 'space'))
-    cls = {}; fea = []
+    cls = {}; fea = ['languagesystem DFLT dflt;', 'languagesystem latn dflt;']
     for ch, ns in variants.items():
         cls[ns[0]] = f'@k_{ns[0].replace(".", "_")}'; fea.append(f'{cls[ns[0]]} = [{" ".join(ns)}];')
     fea.append('feature kern {'); fea += [f'  pos {cls[a]} {cls[b]} {v};' for (a, b), v in sorted(KERN.items())]; fea.append('} kern;')
@@ -589,8 +729,11 @@ def main():
     def common(fb):
         fb.setupGlyphOrder(order); fb.setupCharacterMap(cmap); fb.setupHorizontalMetrics(metrics)
         fb.setupHorizontalHeader(ascent=900, descent=-280, lineGap=0); fb.setupNameTable(names)
-        fb.setupOS2(sTypoAscender=900, sTypoDescender=-280, sTypoLineGap=0, usWinAscent=980, usWinDescent=320,
-                    sCapHeight=700, sxHeight=int(XH * K), usWeightClass=500, achVendID='HAND', fsType=0)
+        fb.setupOS2(version=4, sTypoAscender=900, sTypoDescender=-280, sTypoLineGap=0, usWinAscent=980, usWinDescent=320,
+                    sCapHeight=700, sxHeight=int(XH * K), usWeightClass=400, fsSelection=0xC0,
+                    ulCodePageRange1=0x20000003, ulCodePageRange2=0, achVendID='HAND', fsType=0)
+        fb.font['OS/2'].panose.bFamilyType = 3
+        fb.font['head'].flags |= 0x0003
         fb.setupPost(isFixedPitch=0, italicAngle=0, underlinePosition=-100, underlineThickness=60)
         addOpenTypeFeaturesFromString(fb.font, FEA)
 
@@ -599,7 +742,10 @@ def main():
         tp = TTGlyphPen(None); pen = Cu2QuPen(tp, max_err=1.0)
         for op, a in rec: getattr(pen, op)(*a)
         gl[n] = tp.glyph()
-    fb.setupGlyf(gl); common(fb); fb.setupDummyDSIG(); fb.save(os.path.join(args.out, ps + '.ttf'))
+    fb.setupGlyf(gl); common(fb); fb.setupDummyDSIG()
+    gasp = newTable('gasp'); gasp.version = 1; gasp.gaspRange = {0xFFFF: 0x000F}
+    fb.font['gasp'] = gasp
+    fb.save(os.path.join(args.out, ps + '.ttf'))
     fb = FontBuilder(UPM, isTTF=False); css = {}
     for n, rec in shapes.items():
         pen = T2CharStringPen(metrics[n][0], None)
@@ -610,7 +756,6 @@ def main():
     common(fb); fb.save(os.path.join(args.out, ps + '.otf'))
 
     # specimen
-    from PIL import ImageDraw, ImageFont
     ttf = os.path.join(args.out, ps + '.ttf')
     im = Image.new('RGB', (1600, 520), (140, 80, 200)); d = ImageDraw.Draw(im)
     f = ImageFont.truetype(ttf, 46); y = 20
